@@ -129,6 +129,30 @@ def bot_kicked(chat: Chat, user):
         bot.send_message(LOGS_CHAT_ID, text, parse_mode='HTML', disable_web_page_preview=True)
     )
 
+def phishing_blocked(user, chat: Chat, message_id: int, signs: list[str], urls: list[str],
+                     excerpt: str, deleted: bool, warned: bool, sender_chat: Chat | None = None):
+    text = '🎣 #phishing\n'
+    text += SUPPORT_CALL + '\n\n'
+    if sender_chat is not None:
+        username = f'@{sender_chat.username} ' if sender_chat.username else ''
+        text += f'{username}{html.escape(sender_chat.title or "")} <code>{sender_chat.id}</code>\n'
+    elif user is not None:
+        text += PrintableUser(user).html() + '\n'
+    text += f'{html.escape(chat.title or "")} <code>{chat.id}</code>\n'
+    text += f'Сообщение: <code>{message_id}</code>\n'
+    text += 'Признаки: ' + ', '.join(signs) + '\n'
+    text += 'Удалено: ' + ('да' if deleted else 'нет') + '\n'
+    text += 'Предупреждение в чате: ' + ('да' if warned else 'нет') + '\n'
+    for url in urls[:5]:
+        text += f'<code>{html.escape(url[:300])}</code>\n'
+    if excerpt:
+        text += f'\n<pre>{html.escape(excerpt[:400])}</pre>'
+
+    asyncio.create_task(
+        bot.send_message(LOGS_CHAT_ID, text, parse_mode='HTML', disable_web_page_preview=True)
+    )
+
+
 def cant_talk_to_user(user):
     text = '🤐 #bot_blocked\nby '
     text += PrintableUser(user).html()
