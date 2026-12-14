@@ -163,6 +163,10 @@ def get_link(link: str) -> MonitoredLink:
     with Session() as session:
         return session.query(MonitoredLink).filter(MonitoredLink.link == link).first()
 
+def get_link_by_chat_id(chat_id: int) -> MonitoredLink | None:
+    with Session() as session:
+        return session.query(MonitoredLink).filter(MonitoredLink.chat_id == chat_id).first()
+
 def get_all_monitored_chats() -> list[MonitoredLink]:
     with Session() as session:
         links = session.query(MonitoredLink).all()

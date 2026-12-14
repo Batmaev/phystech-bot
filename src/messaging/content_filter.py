@@ -7,10 +7,12 @@ import unicodedata
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse
 
 from aiogram import Bot, F, Router
+from aiogram.dispatcher.event.bases import UNHANDLED
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import BaseFilter
 from aiogram.types import Message
 
+from ..utils import db
 from ..utils.config import LOGS_CHAT_ID
 from . import logs
 
@@ -24,6 +26,43 @@ _INVISIBLE = dict.fromkeys(map(ord, (
     '\u00ad\u180e\u200b\u200c\u200d\u200e\u200f'
     '\u2060\u2066\u2067\u2068\u2069\ufeff\ufe0e\ufe0f'
 )))
+_LOOKALIKES = str.maketrans({
+    # Latin -> Cyrillic (case-sensitive where upper/lower map differently: M/м vs m/т)
+    'A': 'а', 'a': 'а',
+    'B': 'в', 'b': 'ь',
+    'C': 'с', 'c': 'с',
+    'E': 'е', 'e': 'е',
+    'H': 'н', 'h': 'н',
+    'I': 'и', 'i': 'и',
+    'K': 'к', 'k': 'к',
+    'M': 'м', 'm': 'т',
+    'O': 'о', 'o': 'о',
+    'P': 'р', 'p': 'р',
+    'T': 'т', 't': 'т',
+    'X': 'х', 'x': 'х',
+    'Y': 'у', 'y': 'у',
+    # Non-strict / cursive Latin lookalikes
+    'g': 'д',
+    'n': 'п',
+    'r': 'г',
+    'u': 'и',
+    'w': 'ш',
+    # Greek -> Cyrillic
+    'Α': 'а', 'α': 'а',
+    'Β': 'в', 'β': 'в',
+    'Ε': 'е', 'ε': 'е',
+    'Η': 'н', 'η': 'н',
+    'Κ': 'к', 'κ': 'к',
+    'Μ': 'м', 'μ': 'м',
+    'Ο': 'о', 'ο': 'о',
+    'Ρ': 'р', 'ρ': 'р',
+    'Τ': 'т', 'τ': 'т',
+    'Χ': 'х', 'χ': 'х',
+    'Υ': 'у', 'υ': 'у',
+    # Extended Cyrillic
+    'І': 'и', 'і': 'и',
+    'Ԁ': 'д', 'ԁ': 'д',
+})
 _MINI_APP_HOSTS = {'t.me', 'telegram.me', 'telegram.dog'}
 _LINK_RE = re.compile(
     r'(?<![\w.-])(?:https?://)?(?:t\.me|telegram\.me|telegram\.dog)/\S+',
@@ -34,10 +73,15 @@ _CYRILLIC = re.compile(r'[А-Яа-яЁё]')
 _FOREIGN_LETTER = re.compile(r'[A-Za-z\u0370-\u03ffіІѕЅјЈԁԀ]')
 # Normal Russian tech slang: VPNом, MLщик, PDFка, GitHubе, iPhoneом.
 _TECH_SLANG = re.compile(r'^(?=[A-Za-z]*[A-Z])[A-Za-z]{2,}[а-яё]+$')
+_LONG_STARTAPP_RE = re.compile(r'^[A-Za-z0-9_-]{20,}={0,2}$')
 
 _SIGN_TITLE = 'название чата в тексте'
+_SIGN_DISTORTED_TITLE = 'искажённое название чата в тексте'
 _SIGN_STARTAPP_TITLE = 'название чата в startapp'
+_SIGN_DISTORTED_STARTAPP_TITLE = 'искажённое название чата в startapp'
+_SIGN_LONG_STARTAPP = 'длинный параметр startapp'
 _SIGN_HIDDEN_LINK = 'скрытая ссылка на mini app'
+_SIGN_HIDDEN_OTHER_PREVIEW = 'скрытое превью внешней ссылки'
 _SIGN_BUTTON = 'mini app в кнопке'
 _SIGN_MIXED = 'смешение алфавитов'
 
@@ -46,13 +90,46 @@ _warned_undeleted: deque[tuple[int, int]] = deque(maxlen=200)
 
 @dataclass(frozen=True)
 class PhishingVerdict:
+    is_phishing: bool
     signs: tuple[str, ...]
     urls: tuple[str, ...]
-    excerpt: str
 
 
 def _clean(text: str) -> str:
     return unicodedata.normalize('NFC', text.translate(_INVISIBLE))
+
+
+def _fold_lookalikes(text: str) -> str:
+    return text.translate(_LOOKALIKES).lower()
+
+
+def _match_title(title: str, text: str) -> str | None:
+    """Return 'exact', 'distorted' (homoglyph/lookalike match), or None."""
+    if len(title) < _MIN_TITLE_LEN or not text:
+        return None
+    if title.lower() in text.lower():
+        return 'exact'
+
+    folded_title = _fold_lookalikes(title)
+    folded_text = _fold_lookalikes(text)
+    if folded_title not in folded_text:
+        return None
+
+    # For short titles, require Cyrillic in the matched slice so normal English
+    # words like "top" don't match a Russian chat named "Тор".
+    if len(folded_title) >= 6:
+        return 'distorted'
+    if len(folded_text) != len(text):
+        return 'distorted' if _CYRILLIC.search(text) else None
+
+    start = 0
+    while True:
+        idx = folded_text.find(folded_title, start)
+        if idx == -1:
+            return None
+        if _CYRILLIC.search(text[idx:idx + len(folded_title)]):
+            return 'distorted'
+        start = idx + 1
 
 
 def _parse_tg_url(url: str):
@@ -111,24 +188,46 @@ def _decode_startapp(value: str) -> str:
         return ''
 
 
-def _has_title_in_startapp(title_cf: str, urls: list[str]) -> bool:
-    if len(title_cf) < _MIN_TITLE_LEN:
-        return False
+def _match_title_in_startapp(title: str, urls: list[str]) -> str | None:
+    if len(title) < _MIN_TITLE_LEN:
+        return None
+    best = None
     for url in urls:
         parsed = _parse_tg_url(url)
         if parsed is None:
             continue
         for value in _startapp_values(parsed):
-            if title_cf in _decode_startapp(value).casefold():
-                return True
-    return False
+            match = _match_title(title, _decode_startapp(value))
+            if match == 'distorted':
+                return 'distorted'
+            if match == 'exact':
+                best = 'exact'
+    return best
 
 
-def _has_mixed_script(body: str) -> bool:
-    for word in _WORD_RE.findall(body):
-        if _CYRILLIC.search(word) and _FOREIGN_LETTER.search(word) and not _TECH_SLANG.match(word):
+def _has_long_startapp(urls: list[str]) -> bool:
+    for url in urls:
+        parsed = _parse_tg_url(url)
+        if parsed is None:
+            continue
+        if any(_LONG_STARTAPP_RE.match(v) for v in _startapp_values(parsed)):
             return True
     return False
+
+
+def _mixed_script_count(body: str) -> int:
+    return len({
+        word.casefold()
+        for word in _WORD_RE.findall(body)
+        if _CYRILLIC.search(word) and _FOREIGN_LETTER.search(word) and not _TECH_SLANG.match(word)
+    })
+
+
+def _norm_url(url: str) -> str:
+    cleaned = url.strip().lower()
+    for prefix in ('https://', 'http://'):
+        cleaned = cleaned.removeprefix(prefix)
+    return cleaned.removeprefix('www.').rstrip('/')
 
 
 def _utf16_slice(text: str, offset: int, length: int) -> str:
@@ -156,8 +255,9 @@ def evaluate_phishing(
     button_urls: list[str],
     text_urls: list[str],
     hidden_text_urls: list[str] | None = None,
+    hidden_other_preview: bool = False,
 ) -> PhishingVerdict | None:
-    """Match when a mini app link is present together with at least two phishing signs."""
+    """Return a verdict: is_phishing=True to block, False to log as #maybe_phishing."""
     title = _clean(title or '').strip()
     body = _clean(body or '')
 
@@ -167,33 +267,76 @@ def evaluate_phishing(
     hidden_texts = [url for url in (hidden_text_urls or []) if url and is_mini_app_url(url)]
 
     all_urls = _dedupe_urls((preview, *buttons, *texts, *hidden_texts))
+    title_match = _match_title(title, body)
+    mixed_count = _mixed_script_count(body)
+
     if not all_urls:
-        return None
+        # Without a mini app link, never delete — only log suspicious combinations.
+        has_text_sign = title_match is not None or mixed_count >= 1
+        suspicious = (
+            title_match == 'distorted'
+            or (title_match == 'exact' and mixed_count >= 1)
+            or mixed_count >= 2
+            or (hidden_other_preview and has_text_sign)
+        )
+        if not suspicious:
+            return None
+
+        signs = []
+        if title_match == 'distorted':
+            signs.append(_SIGN_DISTORTED_TITLE)
+        elif title_match == 'exact':
+            signs.append(_SIGN_TITLE)
+        if hidden_other_preview:
+            signs.append(_SIGN_HIDDEN_OTHER_PREVIEW)
+        if mixed_count >= 1:
+            signs.append(_SIGN_MIXED)
+        return PhishingVerdict(is_phishing=False, signs=tuple(signs), urls=())
 
     visible_keys = {_url_key(url) for url in texts}
     has_hidden_link = bool(hidden_texts) or (
         preview is not None and _url_key(preview) not in visible_keys
     )
+    startapp_match = _match_title_in_startapp(title, all_urls)
 
-    title_cf = title.casefold()
-    has_title = len(title) >= _MIN_TITLE_LEN and title_cf in body.casefold()
-
+    # Strong sign = 4 (blocks on its own), normal = 2 (two block), weak = 1 (#maybe_phishing).
     signs = []
-    if has_title:
+    score = 0
+    if title_match == 'distorted':
+        signs.append(_SIGN_DISTORTED_TITLE)
+        score += 4
+    elif title_match == 'exact':
         signs.append(_SIGN_TITLE)
-    if _has_title_in_startapp(title_cf, all_urls):
+        score += 2
+
+    if startapp_match == 'distorted':
+        signs.append(_SIGN_DISTORTED_STARTAPP_TITLE)
+        score += 4
+    elif startapp_match == 'exact':
         signs.append(_SIGN_STARTAPP_TITLE)
+        score += 2
+    elif _has_long_startapp(all_urls):
+        signs.append(_SIGN_LONG_STARTAPP)
+        score += 1
+
     if has_hidden_link:
         signs.append(_SIGN_HIDDEN_LINK)
+        score += 2
     if buttons:
         signs.append(_SIGN_BUTTON)
-    if _has_mixed_script(body):
+        score += 2
+    if mixed_count >= 1:
         signs.append(_SIGN_MIXED)
+        score += 2
 
-    if len(signs) < 2:
+    if not signs:
         return None
 
-    return PhishingVerdict(signs=tuple(signs), urls=tuple(all_urls), excerpt=body.strip()[:1000])
+    return PhishingVerdict(
+        is_phishing=score >= 4,
+        signs=tuple(signs),
+        urls=tuple(all_urls),
+    )
 
 
 def _preview_url(message: Message) -> str | None:
@@ -244,17 +387,33 @@ def _text_mini_app_urls(text: str | None, entities) -> tuple[list[str], list[str
     return _dedupe_urls(visible), _dedupe_urls(hidden)
 
 
+def _has_hidden_other_preview(preview_url: str | None, body: str, message: Message) -> bool:
+    if not preview_url or is_mini_app_url(preview_url):
+        return False
+    needle = _norm_url(preview_url)
+    if not needle or needle in body.lower():
+        return False
+    for entities in (message.entities, message.caption_entities):
+        for entity in entities or ():
+            if entity.type == 'text_link' and entity.url and _norm_url(entity.url) == needle:
+                return False
+    return True
+
+
 def detect_phishing(message: Message) -> PhishingVerdict | None:
     parts = [part for part in (message.text, message.caption) if part]
+    body = '\n'.join(parts)
+    preview = _preview_url(message)
     text_visible, text_hidden = _text_mini_app_urls(message.text, message.entities)
     cap_visible, cap_hidden = _text_mini_app_urls(message.caption, message.caption_entities)
     return evaluate_phishing(
         message.chat.title,
-        '\n'.join(parts),
-        _preview_url(message),
+        body,
+        preview,
         _button_mini_app_urls(message),
         text_visible + cap_visible,
         text_hidden + cap_hidden,
+        hidden_other_preview=_has_hidden_other_preview(preview, body, message),
     )
 
 
@@ -264,6 +423,18 @@ class _PhishingFilter(BaseFilter):
         if verdict is None:
             return False
         return {'verdict': verdict}
+
+
+def _chat_link(message: Message) -> str | None:
+    monitored = db.get_link_by_chat_id(message.chat.id)
+    if monitored is not None and monitored.link:
+        return monitored.link
+    if message.chat.username:
+        return f'https://t.me/{message.chat.username}/{message.message_id}'
+    chat_id_str = str(message.chat.id)
+    if chat_id_str.startswith('-100'):
+        return f'https://t.me/c/{chat_id_str.removeprefix("-100")}/{message.message_id}'
+    return None
 
 
 def _sender_mention(message: Message) -> str:
@@ -314,7 +485,7 @@ async def _admin_mentions(bot: Bot, chat_id: int, sender_id: int | None) -> str:
             break
         mentions.append(mention)
         total_len += len(mention) + 1
-        if len(mentions) >= 20:
+        if len(mentions) >= 4:
             break
     return ' '.join(mentions)
 
@@ -342,7 +513,7 @@ async def _warn_chat(bot: Bot, message: Message, deleted: bool) -> bool:
             )
             text = 'Не кликайте — вас взломают'
             if mentions:
-                text += '\n' + mentions
+                text += '\n\n' + mentions
             await message.reply(text, parse_mode='HTML', disable_web_page_preview=True)
             _warned_undeleted.append(key)
     except TelegramAPIError:
@@ -361,16 +532,11 @@ async def _warn_chat(bot: Bot, message: Message, deleted: bool) -> bool:
     _PhishingFilter(),
 )
 async def drop_phishing(message: Message, bot: Bot, verdict: PhishingVerdict):
+    chat_link = _chat_link(message)
+    if not verdict.is_phishing:
+        logs.maybe_phishing(message, chat_link, list(verdict.signs))
+        return UNHANDLED
+
     deleted = await _try_delete(message)
-    warned = await _warn_chat(bot, message, deleted)
-    logs.phishing_blocked(
-        message.from_user,
-        message.chat,
-        message.message_id,
-        list(verdict.signs),
-        list(verdict.urls),
-        verdict.excerpt,
-        deleted,
-        warned,
-        sender_chat=message.sender_chat,
-    )
+    await _warn_chat(bot, message, deleted)
+    logs.phishing_blocked(message, chat_link, list(verdict.signs), deleted)

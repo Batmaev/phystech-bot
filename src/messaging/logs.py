@@ -129,25 +129,53 @@ def bot_kicked(chat: Chat, user):
         bot.send_message(LOGS_CHAT_ID, text, parse_mode='HTML', disable_web_page_preview=True)
     )
 
-def phishing_blocked(user, chat: Chat, message_id: int, signs: list[str], urls: list[str],
-                     excerpt: str, deleted: bool, warned: bool, sender_chat: Chat | None = None):
-    text = '🎣 #phishing\n'
-    text += SUPPORT_CALL + '\n\n'
-    if sender_chat is not None:
-        username = f'@{sender_chat.username} ' if sender_chat.username else ''
-        text += f'{username}{html.escape(sender_chat.title or "")} <code>{sender_chat.id}</code>\n'
-    elif user is not None:
-        text += PrintableUser(user).html() + '\n'
-    text += f'{html.escape(chat.title or "")} <code>{chat.id}</code>\n'
-    text += f'Сообщение: <code>{message_id}</code>\n'
-    text += 'Признаки: ' + ', '.join(signs) + '\n'
-    text += 'Удалено: ' + ('да' if deleted else 'нет') + '\n'
-    text += 'Предупреждение в чате: ' + ('да' if warned else 'нет') + '\n'
-    for url in urls[:5]:
-        text += f'<code>{html.escape(url[:300])}</code>\n'
-    if excerpt:
-        text += f'\n<pre>{html.escape(excerpt[:400])}</pre>'
+def _format_phishing_log(
+    header: str,
+    message,
+    chat_link: str | None,
+    signs: list[str],
+    status: str | None = None,
+) -> str:
+    text = header
+    if message.sender_chat is not None:
+        sender = message.sender_chat
+        username = f'@{sender.username} ' if sender.username else ''
+        text += f'{username}{html.escape(sender.title or "")} <code>{sender.id}</code>\n'
+    elif message.from_user is not None:
+        text += PrintableUser(message.from_user).html() + '\n'
 
+    chat = message.chat
+    chat_name = html.escape(chat.title or str(chat.id))
+    if chat_link:
+        text += f'<a href="{html.escape(chat_link, quote=True)}">{chat_name}</a>\n'
+    else:
+        text += f'{chat_name} <code>{chat.id}</code>\n'
+
+    if status is not None:
+        text += f'\n{status}\n'
+
+    if signs:
+        text += '\nПризнаки:\n'
+        text += '\n'.join(f'• {html.escape(sign)}' for sign in signs) + '\n'
+
+    budget = max(0, 3500 - len(text))
+    raw_json = html.escape(message.model_dump_json(exclude_defaults=True)[:budget])
+    text += f'\n<pre><code class="language-json">{raw_json}</code></pre>'
+    return text
+
+
+def phishing_blocked(message, chat_link: str | None, signs: list[str], deleted: bool):
+    header = f'🎣 #phishing\n{SUPPORT_CALL}\n\n'
+    status = 'Удалено' if deleted else 'Не удалено'
+    text = _format_phishing_log(header, message, chat_link, signs, status=status)
+    asyncio.create_task(
+        bot.send_message(LOGS_CHAT_ID, text, parse_mode='HTML', disable_web_page_preview=True)
+    )
+
+
+def maybe_phishing(message, chat_link: str | None, signs: list[str]):
+    header = '🤔 #maybe_phishing\n\n'
+    text = _format_phishing_log(header, message, chat_link, signs)
     asyncio.create_task(
         bot.send_message(LOGS_CHAT_ID, text, parse_mode='HTML', disable_web_page_preview=True)
     )
